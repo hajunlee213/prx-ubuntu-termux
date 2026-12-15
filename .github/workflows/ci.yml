@@ -1,0 +1,83 @@
+# CI for prx-ubuntu-termux. The scripts target Termux, so CI only checks syntax,
+# lints them, smoke-tests --help on a non-Termux host, and enforces ASCII-only files.
+name: "CI"
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: "syntax, shellcheck, help, ascii"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: List shell scripts by shebang
+        run: |
+          set -euo pipefail
+          list="$RUNNER_TEMP/shell-scripts.tsv"
+          : > "$list"
+          find . -path ./.git -prune -o -type f -print | sort | while IFS= read -r f; do
+            first=$(head -n 1 "$f" 2>/dev/null || true)
+            case "$first" in
+              '#!'*)
+                if printf '%s\n' "$first" | grep -Eq '[/ ](ba|da|z|k)?sh( |$)'; then
+                  case "$first" in
+                    *bash*) shell=bash ;;
+                    *) shell=sh ;;
+                  esac
+                  printf '%s\t%s\n' "$f" "$shell" >> "$list"
+                fi
+                ;;
+            esac
+          done
+          cat "$list"
+          test -s "$list" || { echo "::error::no shell scripts found"; exit 1; }
+
+      - name: Syntax check (bash -n for bash, sh -n for sh)
+        run: |
+          set -euo pipefail
+          status=0
+          while IFS=$'\t' read -r f shell; do
+            case "$shell" in
+              bash) bash -n "$f" ;;
+              sh) sh -n "$f" ;;
+            esac || { echo "::error file=$f::syntax check failed"; status=1; }
+          done < "$RUNNER_TEMP/shell-scripts.tsv"
+          exit "$status"
+
+      - name: shellcheck -S warning
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          status=0
+          while IFS=$'\t' read -r f shell; do
+            shellcheck -S warning -s "$shell" "$f" || status=1
+          done < "$RUNNER_TEMP/shell-scripts.tsv"
+          exit "$status"
+
+      - name: --help smoke test (non-Termux host)
+        env:
+          PREFIX: /tmp/fakeprefix
+          TMPDIR: /tmp
+        run: |
+          set -euo pipefail
+          bash setup-desktop.sh --help
+          bash bin/puland --help
+
+      - name: Non-ASCII check (README.md exempt)
+        run: |
+          set -uo pipefail
+          rc=0
+          LC_ALL=C grep -rlP --exclude-dir=.git --exclude=README.md '[^\x00-\x7F]' . || rc=$?
+          case "$rc" in
+            0) echo "::error::non-ASCII characters found in the files listed above (only README.md may contain them)"; exit 1 ;;
+            1) echo "ASCII check passed" ;;
+            *) echo "::error::grep failed with status $rc"; exit "$rc" ;;
+          esac
