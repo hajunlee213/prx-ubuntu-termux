@@ -288,7 +288,7 @@ build_cmd() {
     [ -e /dev/dma_heap ] && BINDS+=(-b /dev/dma_heap)
     GPU_ENV=(MESA_LOADER_DRIVER_OVERRIDE=kgsl TURNIP_KMD=kgsl GALLIUM_DRIVER=freedreno
       FD_FORCE_KGSL=1 XWAYLAND_FORCE_KGSL_SURFACELESS=1
-      PRX_VIRT_DRM=1 FD_MESA_DEBUG=noubwc,notile)
+      PRX_VIRT_DRM=1 "FD_MESA_DEBUG=noubwc,notile")
   else
     GPU_ENV=(LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe PRX_VIRT_DRM=1)
   fi
