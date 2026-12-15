@@ -1,0 +1,29 @@
+#!/bin/sh
+# Chrome wrapper for the puland desktop.
+# CHROME_OZONE=wayland (default; native Wayland GPU compositing via PRX_VIRT_DRM=1 and FD_MESA_DEBUG=noubwc,notile) | x11
+#  - wayland: virtual DRM renderD128, linear dma-buf, ANGLE GLES, zwp_text_input_v3 for input methods
+#  - x11: fallback through the guest Xwayland; ANGLE Vulkan with Vulkan compositing; input methods via the GTK fcitx module
+has_profile=0
+for arg in "$@"; do
+  case "$arg" in
+    --profile-directory|--profile-directory=*) has_profile=1; break ;;
+  esac
+done
+if [ "$has_profile" -eq 0 ]; then
+  set -- --profile-directory="${CHROME_PROFILE:-Default}" "$@"
+fi
+COMMON="--no-sandbox --test-type --disable-dev-shm-usage --disable-crash-reporter --lang=ko --ignore-gpu-blocklist --no-zygote"
+if [ "${CHROME_OZONE:-wayland}" = x11 ]; then
+  export GTK_IM_MODULE="${GTK_IM_MODULE:-fcitx}"
+  exec google-chrome $COMMON --ozone-platform=x11 \
+    --use-gl=angle --use-angle=vulkan --enable-features=Vulkan "$@"
+fi
+export PRX_VIRT_DRM="${PRX_VIRT_DRM:-1}"
+export EGL_PLATFORM=surfaceless
+export FD_MESA_DEBUG="${FD_MESA_DEBUG:-noubwc,notile}"
+case ",$FD_MESA_DEBUG," in
+  *,flush,*) ;;
+  *) export FD_MESA_DEBUG="$FD_MESA_DEBUG,flush" ;;
+esac
+exec google-chrome $COMMON --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 \
+  --use-gl=angle --use-angle=gles "$@"
