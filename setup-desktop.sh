@@ -59,7 +59,7 @@ Usage: setup-desktop.sh [options]
 Installs prx, an Ubuntu 26.04 guest and the KDE Plasma desktop started by `puland`.
 
 Options:
-  --distro NAME          guest container name (default: ubuntu)
+  --distro NAME          guest container name (default: ubuntu); the guest is always Ubuntu
   --prefix DIR           host install prefix for prx and puland (default: $HOME/.local)
   --prx-repo URL         prx-hybrid repository (default: https://github.com/hajunlee213/prx-hybrid.git)
   --prx-ref REF          branch, tag or commit to check out (default: main)
@@ -77,7 +77,7 @@ Options:
   -h, --help             show this help
 
 Steps: 1 preflight, 2 runtime, 3 rootfs, 4 guest, 5 mesa (kgsl only), 6 host.
-Without --rootfs-url only the distro "ubuntu" can be fetched automatically.
+--distro only names the container; without --rootfs-url the guest is always Ubuntu Base 26.04 arm64.
 EOF
 }
 
@@ -324,6 +324,24 @@ step_runtime() {
 	mark_done 2
 }
 
+# Ubuntu 26.04 links /usr/bin/<tool> to the Rust coreutils (uutils) multicall binary, whose argument
+# parsing breaks under prx (`head: extra argument`). Base images also carry GNU coreutils as
+# /usr/bin/gnu<tool>. Point the links at the GNU tools from the host, so apt and dpkg work until
+# provision.sh installs coreutils-from-gnu properly. Idempotent.
+gnu_coreutils_links() {
+	local l t name n=0
+	for l in "$ROOTFS_DIR"/usr/bin/* "$ROOTFS_DIR"/usr/sbin/*; do
+		[ -L "$l" ] || continue
+		t=$(readlink "$l")
+		case "$t" in */cargo/bin/coreutils/*) ;; *) continue ;; esac
+		name=${t##*/}
+		[ -e "$ROOTFS_DIR/usr/bin/gnu$name" ] || continue
+		if [ "${l%/*}" = "$ROOTFS_DIR/usr/bin" ]; then ln -sfn "gnu$name" "$l"; else ln -sfn "../bin/gnu$name" "$l"; fi
+		n=$((n + 1))
+	done
+	[ "$n" -eq 0 ] || info "pointed $n coreutils links at the GNU tools (gnu*)"
+}
+
 # ---- step 3: rootfs -------------------------------------------------------
 # Sets ROOTFS_FETCH_URL, ROOTFS_FETCH_SHA and ROOTFS_FETCH_NAME.
 resolve_ubuntu_base() {
@@ -365,7 +383,6 @@ step_rootfs() {
 		ROOTFS_FETCH_SHA=$ROOTFS_SHA
 		ROOTFS_FETCH_NAME=$(basename "$ROOTFS_URL")
 	else
-		[ "$DISTRO" = ubuntu ] || die "--distro $DISTRO needs --rootfs-url and --rootfs-sha256"
 		info "looking up Ubuntu Base arm64 on cdimage.ubuntu.com"
 		resolve_ubuntu_base
 		if [ -n "$ROOTFS_SHA" ]; then
@@ -394,10 +411,11 @@ step_rootfs() {
 	[ -x "$PRX_BIN" ] || die "$PRX_BIN missing: run step 2 first"
 	run "$PRX_BIN" install "$DISTRO" "$file" --sha256 "$ROOTFS_FETCH_SHA"
 	if [ "$DRY_RUN" = 0 ]; then
+		gnu_coreutils_links
 		# Post-install check: dangling links and whether head works (uutils multicall problem).
 		chk=$("$PRX_BIN" login "$DISTRO" -- sh -c 'n=$(find /usr/bin /usr/sbin /usr/lib/cargo/bin -xtype l 2>/dev/null | wc -l); echo "dangling_links=$n"; if /usr/bin/head -n 1 /etc/os-release >/dev/null 2>&1; then echo head=ok; else echo head=broken; fi' 2>&1) || true
 		printf '%s\n' "$chk" | sed 's/^/  guest: /'
-		case "$chk" in *head=broken*) warn "guest head is broken (uutils multicall); provision.sh switches to GNU coreutils, but apt may fail first: see notes" ;; esac
+		case "$chk" in *head=broken*) die "guest head is still broken after the GNU coreutils links (uutils multicall)" ;; esac
 	else
 		info "[dry-run] check: prx login $DISTRO -- head -n 1 /etc/os-release and dangling-link count"
 	fi
@@ -523,6 +541,7 @@ step_guest() {
 	fi
 	[ -f "$ROOTFS_DIR/etc/os-release" ] || [ "$DRY_RUN" = 1 ] || die "container $DISTRO is missing"
 	fetch_anland
+	[ "$DRY_RUN" = 1 ] || gnu_coreutils_links
 	info "copy guest/ -> $guest_dst"
 	run mkdir -p "$guest_dst"
 	run cp -R "$REPO_DIR/guest/." "$guest_dst/"
@@ -683,10 +702,10 @@ step_host() {
 
 	# Final check: puland dry-run prints the prx command line and checks; it starts nothing.
 	if [ "$DRY_RUN" = 1 ]; then
-		info "[dry-run] $PREFIX_DIR/bin/puland --dry-run"
+		info "[dry-run] PRXPLASMA_DISTRO=$DISTRO $PREFIX_DIR/bin/puland --dry-run"
 	else
 		[ -x "$PREFIX_DIR/bin/puland" ] || die "$PREFIX_DIR/bin/puland not installed (is bin/ in this repo complete?)"
-		run "$PREFIX_DIR/bin/puland" --dry-run
+		run env PRXPLASMA_DISTRO="$DISTRO" "$PREFIX_DIR/bin/puland" --dry-run
 	fi
 	mark_done 6
 }
@@ -713,7 +732,7 @@ cat <<EOF
 
 == next steps ==
   1. Open the Anland app (com.anland.termux) and leave it running.
-  2. In Termux run: puland
+  2. In Termux run: $( [ "$DISTRO" = ubuntu ] && echo puland || echo "PRXPLASMA_DISTRO=$DISTRO puland")
      (first start takes a while; puland --stop stops the desktop, puland --restart restarts it)
   3. Korean input: Shift/Hangul key on the keyboard; check fcitx5 in the Plasma tray.
   4. Chrome (if --with-browser): chrome-session inside the desktop, or from the app menu.

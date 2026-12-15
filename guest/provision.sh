@@ -128,8 +128,8 @@ apt-get -q update
 # (`head: extra argument`), so switch to GNU coreutils before anything else runs.
 if dpkg_installed coreutils-from-uutils; then
 	log "switching to GNU coreutils"
-	$APT install coreutils-from-gnu
-	apt-get -y -q --allow-remove-essential remove coreutils-from-uutils
+	# The two packages conflict, so swap them in one transaction (trailing "-" removes).
+	$APT --allow-remove-essential install coreutils-from-gnu coreutils-from-uutils-
 fi
 /usr/bin/head -n 1 /etc/os-release >/dev/null 2>&1 || die "head still fails (uutils multicall?); see notes"
 
@@ -146,6 +146,7 @@ install_anland() {
 install_anland
 
 # --- 2. locales ------------------------------------------------------------
+dpkg_installed locales || $APT install locales
 ensure_locale en_US.UTF-8
 if [ "$WITH_KOREAN" = 1 ]; then
 	ensure_locale ko_KR.UTF-8
