@@ -353,10 +353,11 @@ FREEDRENO_ICD=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
 if [ -e /dev/kgsl-3d0 ] && [ "${LIBGL_ALWAYS_SOFTWARE:-}" != 1 ] && [ -e "$FREEDRENO_ICD" ]; then
   export VK_DRIVER_FILES="$FREEDRENO_ICD" VK_ICD_FILENAMES="$FREEDRENO_ICD"
 fi
-# System D-Bus: same approach as xfce-session-start (for system services such as timedate1)
-if ! timeout 3 dbus-send --system --dest=org.freedesktop.DBus --print-reply / org.freedesktop.DBus.GetId >/dev/null 2>&1; then
-  rm -f /run/dbus/pid /run/dbus/system_bus_socket
-  dbus-daemon --system --fork >/dev/null 2>&1 || echo "PRXPLASMA: system dbus failed" >&2
+# System D-Bus (system services such as timedate1, polkit): prx-hybrid contrib/system-bus
+if [ -x /usr/local/libexec/prx-system-bus-start ]; then
+  /usr/local/libexec/prx-system-bus-start || echo "PRXPLASMA: system dbus failed" >&2
+else
+  echo "PRXPLASMA: system dbus skipped (/usr/local/libexec/prx-system-bus-start missing; see prx-hybrid contrib/system-bus)" >&2
 fi
 exec dbus-run-session -- startplasma-wayland'
 

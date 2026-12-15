@@ -6,7 +6,7 @@
 #   2 runtime    Termux packages, prx-hybrid checkout, make install, proot-prx, prx build
 #   3 rootfs     Ubuntu Base 26.04 arm64 from cdimage.ubuntu.com, prx install
 #   4 guest      copy guest/ into the rootfs and run guest/provision.sh as fake root
-#   5 host       bin/* to PREFIX/bin, prx-hybrid contrib (system-bus, sudo-bridge, prx-apps), puland --dry-run
+#   6 host       bin/* to PREFIX/bin, prx-hybrid contrib (system-bus, pipewire, sudo-bridge, prx-open, prx-apps), puland --dry-run
 #
 # Usage: setup-desktop.sh [options]     (see -h)
 set -eu
@@ -199,7 +199,8 @@ stage_file() {
 		info "unchanged $dst"
 		return 0
 	fi
-	mkdir -p "$(dirname "$dst")"
+	# Termux's umask is 077; guest system directories need the usual 755.
+	(umask 022 && mkdir -p "$(dirname "$dst")")
 	if [ -e "$dst" ]; then
 		cp -p "$dst" "$dst.bak-$(date +%Y%m%d%H%M%S)"
 	fi
@@ -672,6 +673,15 @@ step_host() {
 			"$ROOTFS_DIR/etc/dbus-1/system.d/org.freedesktop.timedate1.conf" 0644
 		stage_file "$c/49-prx.rules" "$ROOTFS_DIR/etc/polkit-1/rules.d/49-prx.rules" 0644 \
 			"s/subject.user == \"USER\"/subject.user == \"$me\"/"
+		stage_file "$c/session-start-snippet.sh" "$ROOTFS_DIR/usr/local/libexec/prx-system-bus-start" 0755
+	fi
+
+	# contrib/pipewire: no real-time threads for PipeWire clients (RLIMIT_RTTIME is 0 under prx).
+	c=$src/contrib/pipewire
+	if [ -f "$c/90-prx-no-rt.conf" ]; then
+		stage_file "$c/90-prx-no-rt.conf" "$ROOTFS_DIR/etc/pipewire/client.conf.d/90-prx-no-rt.conf" 0644
+	elif [ "$DRY_RUN" = 0 ]; then
+		warn "$c/90-prx-no-rt.conf not found; PipeWire clients such as plasmashell may be killed (RLIMIT_RTTIME)"
 	fi
 
 	# contrib/sudo-bridge (README "Install").
