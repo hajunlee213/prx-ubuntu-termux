@@ -1,0 +1,762 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# puland - start KDE Plasma (Wayland) in the prx Ubuntu guest and draw it through the
+# Anland display daemon on the Termux host.
+#  - No host compositor (KWin/Weston) is used. The guest's kwin_wayland draws straight into the Anland socket.
+#  - On the host only the anland daemon is started: $TMPDIR/anland/display_daemon.sock.
+#    A live daemon is reused; other processes are left alone.
+#  - The guest environment follows the upstream container mode (startplasma-anland.sh start_container / run_container_session).
+#  - Binds: $TMPDIR/anland -> /tmp/anland; nimf socket dir -> /tmp/nimf and /tmp/xdg/nimf;
+#    /dev/kgsl-3d0 and /dev/dma_heap only with an Adreno GPU (see PULAND_GPU).
+#  - The guest must already contain startplasma-wayland, dbus-run-session and kwin_wayland.
+#    This script installs nothing and stops if they are missing.
+#  - Logs: $TMPDIR/puland.log, pid: $TMPDIR/puland.pid, lock: $TMPDIR/puland.lock (fd 9, held for the session).
+#  - Host only: never run inside a prx container.
+#
+# Environment (all optional):
+#   PRXPLASMA_DISTRO           guest name (default: ubuntu)
+#   PULAND_PRX                 prx binary (default: prx from PATH, then ~/.local/bin/prx)
+#   PRX_HOME                   prx data dir (default: ${XDG_DATA_HOME:-~/.local/share}/prx)
+#   PULAND_GPU                 kgsl | software | auto (default: auto, kgsl when /dev/kgsl-3d0 exists)
+#   PULAND_SDCARD              host path bound to /sdcard_ext (default: none)
+#   PULAND_LOCALE              guest LANG/LC_ALL (default: LANG from the guest /etc/default/locale, else en_US.UTF-8)
+#   PULAND_TZ                  guest timezone (default: Android timezone, else guest /etc/timezone, else UTC)
+#   PRXPLASMA_NO_APP_SWITCH=1  do not bring the Anland app to the front
+
+PFX="${PREFIX:-/data/data/com.termux/files/usr}"
+TMPDIR="${TMPDIR:-$PFX/tmp}"
+PULAND_VERSION=0.1.0
+PRX="${PULAND_PRX:-$(command -v prx 2>/dev/null)}"
+[ -n "$PRX" ] || PRX="$HOME/.local/bin/prx"
+DISTRO="${PRXPLASMA_DISTRO:-ubuntu}"
+PRX_HOME_DIR="${PRX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/prx}"
+ROOTFS="$PRX_HOME_DIR/rootfs/$DISTRO"
+PULAND_GPU="${PULAND_GPU:-auto}"
+ANLAND_DIR="$TMPDIR/anland"
+ANLAND_SOCK="$ANLAND_DIR/display_daemon.sock"
+ANLAND_MARK="$TMPDIR/puland.anland-started"
+HOST_RUN="$TMPDIR/run"
+LOCK_FILE="$TMPDIR/puland.lock"
+LOG="$TMPDIR/puland.log"
+PIDFILE="$TMPDIR/puland.pid"
+GUEST_ANLAND_SOCK=/tmp/anland/display_daemon.sock
+uid=$(id -u)
+case "$0" in
+  */*) SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" ;;
+  *) SELF="$(command -v "$0" 2>/dev/null || echo "$0")" ;;
+esac
+
+# Host-only check: refuse to run when we are traced by a proot-style wrapper or inside a prx container.
+under_proot() {
+  local l tpid="" tname=""
+  while IFS= read -r l; do
+    case "$l" in TracerPid:*) tpid="${l#TracerPid:}"; tpid="${tpid//[[:space:]]/}" ;; esac
+  done 2>/dev/null < /proc/$$/status
+  [ -n "$tpid" ] && [ "$tpid" != 0 ] || return 1
+  while IFS= read -r l; do
+    case "$l" in Name:*) tname="${l#Name:}"; tname="${tname//[[:space:]]/}" ;; esac
+  done 2>/dev/null < "/proc/$tpid/status"
+  case "$tname" in proot*) return 0 ;; esac
+  return 1
+}
+if [ -n "${PRX_ROOTFS:-}" ] || [ -n "${PRX_SESSION:-}" ] || under_proot; then
+  echo "FAILED: puland must be run on the Termux host, not inside a prx container." >&2
+  exit 1
+fi
+
+orig_args=("$@")
+dry_run=false
+run_fg=false
+stop_only=false
+force_restart=false
+wait_ready=true
+
+show_help() {
+cat <<HELP_EOF
+puland $PULAND_VERSION - start KDE Plasma (Wayland) in the prx guest on the Anland display (Termux host only)
+
+Usage: puland [OPTION]
+  (no option)   check host and guest, start the anland daemon if needed, start Plasma in the background.
+                Refuses to start while another session is still active (use --restart).
+  --restart     stop all existing Anland/KWin/puland sessions and processes, then start again
+  --wait        same as the default: wait and show boot progress
+  --no-wait     return right after starting in the background
+  --fg          run in the foreground (blocks until the session ends)
+  --stop        stop the guest processes puland started (anland daemon only if puland started it)
+  --dry-run     print host/guest checks and the prx command line; start nothing
+  --version     print the version
+  --help, -h    show this help
+
+Environment (optional): PRXPLASMA_DISTRO (default ubuntu), PULAND_PRX, PRX_HOME, PULAND_GPU (kgsl|software|auto),
+  PULAND_SDCARD, PULAND_LOCALE (default: guest LANG, else en_US.UTF-8), PULAND_TZ (default: Android tz, else guest, else UTC),
+  PRXPLASMA_NO_APP_SWITCH=1
+Socket: $ANLAND_SOCK (guest: $GUEST_ANLAND_SOCK)
+Log: $LOG, pid: $PIDFILE
+HELP_EOF
+}
+
+while (($# >= 1)); do
+  case "$1" in
+  --help | -h) show_help; exit 0 ;;
+  --version | -V) echo "puland $PULAND_VERSION"; exit 0 ;;
+  --restart | --force) force_restart=true ;;
+  --stop) stop_only=true ;;
+  --dry-run) dry_run=true ;;
+  --fg) run_fg=true ;;
+  --wait) wait_ready=true ;;
+  --no-wait) wait_ready=false ;;
+  *) echo "Invalid option: $1" >&2; show_help; exit 2 ;;
+  esac
+  shift
+done
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+die() { log "FAILED: $*"; exit 1; }
+
+# pgrp of a pid (field 5 of /proc/PID/stat)
+pgid_of() {
+  local s
+  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  s=${s##*) }
+  set -- $s
+  echo "$3"
+}
+
+# Does /proc/PID/environ contain PRXPLASMA_STACK=1? (set on the prx wrapper and inherited by guest processes)
+has_stack_tag() {
+  local e
+  while IFS= read -r -d '' e; do
+    [ "$e" = "PRXPLASMA_STACK=1" ] && return 0
+  done 2>/dev/null < "/proc/$1/environ"
+  return 1
+}
+guest_pids() {
+  local p pid
+  for p in /proc/[0-9]*; do
+    [ -O "$p" ] || continue
+    pid="${p#/proc/}"
+    [ "$pid" = "$$" ] && continue
+    has_stack_tag "$pid" && echo "$pid"
+  done
+}
+
+# Is the host anland daemon socket alive? (without nc, only the file's existence is checked)
+anland_live() {
+  [ -S "$ANLAND_SOCK" ] || return 1
+  command -v nc >/dev/null 2>&1 || return 0
+  timeout 2 nc -z -U "$ANLAND_SOCK" 2>/dev/null
+}
+
+# Find a same-uid process by comm name. The read builtin is used because $(cat) forks per process
+# and made the /proc scan take about 3.5 s.
+proc_comm_running() {
+  local p c
+  for p in /proc/[0-9]*; do
+    [ -O "$p" ] || continue
+    IFS= read -r c 2>/dev/null < "$p/comm" || continue
+    [ "$c" = "$1" ] && return 0
+  done
+  return 1
+}
+anland_proc_running() { proc_comm_running anland; }
+host_kwin_running() {
+  pgrep -u "$uid" -f '^/data/data/com.termux/files/usr/bin/(kwin_wayland|kwin_wayland_wrapper|plasmashell|plasma_session)( |$)|^(/[^ ]*/)?startplasma-wayland( |$)|^dbus-run-session startplasma-wayland( |$)|^bash .*/startplasma-anland\.sh( |$)' >/dev/null 2>&1
+}
+# Optional native (Termux) Weston stack
+host_weston_running() {
+  pgrep -u "$uid" -f '^weston --backend=anland|^bash .*startweston-anland\.sh' >/dev/null 2>&1
+}
+lock_held() {
+  [ -e "$1" ] || return 1
+  ( exec 9<"$1" && ! flock -n 9 ) 2>/dev/null
+}
+puland_pid_alive() {
+  local p
+  [ -r "$PIDFILE" ] || return 1
+  read -r p _ < "$PIDFILE" 2>/dev/null || return 1
+  [ -n "${p:-}" ] && [ "$p" != "$$" ] && [ -d "/proc/$p" ] &&
+    tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q puland
+}
+detect_active_sessions() {
+  local -a found=()
+  if lock_held "$LOCK_FILE" || puland_pid_alive || [ -n "$(guest_pids)" ]; then
+    found+=("puland (prx $DISTRO)")
+  fi
+  if lock_held "$TMPDIR/tnland.lock" || host_kwin_running; then
+    found+=("native Termux KWin (tnland)")
+  fi
+  if host_weston_running; then
+    found+=("native Termux Weston (tnland)")
+  fi
+  if anland_proc_running; then
+    found+=("anland daemon")
+  fi
+  [ ${#found[@]} -gt 0 ] || return 1
+  local out
+  printf -v out '%s, ' "${found[@]}"
+  echo "${out%, }"
+}
+
+# Find an optional helper: PATH first, then ~/.local/bin. Prints the path, or fails.
+find_tool() {
+  command -v "$1" 2>/dev/null && return 0
+  [ -x "$HOME/.local/bin/$1" ] && { echo "$HOME/.local/bin/$1"; return 0; }
+  return 1
+}
+
+# Anland's Termux-side rish (Shizuku shell) for the app switch: PATH first, then ~/.local/bin.
+rish_bin() { find_tool rish; }
+
+# Host anland daemon: reuse it when live, otherwise start only the daemon. KWin/Weston are never touched.
+start_anland() {
+  if anland_live; then
+    log "anland daemon already live at $ANLAND_SOCK (reused, not touched)"
+    return 0
+  fi
+  command -v anland >/dev/null 2>&1 || die "anland command not found; install the Anland Termux package by hand first"
+  if anland_proc_running; then
+    die "an anland process is running but $ANLAND_SOCK is not live; stop it manually and retry"
+  fi
+  mkdir -p "$ANLAND_DIR" || die "cannot create $ANLAND_DIR"
+  rm -f "$ANLAND_SOCK"
+  local pid
+  if command -v setsid >/dev/null 2>&1; then
+    setsid anland --socket "$ANLAND_SOCK" > "$ANLAND_DIR/anland.log" 2>&1 < /dev/null 9>&- &
+  else
+    nohup anland --socket "$ANLAND_SOCK" > "$ANLAND_DIR/anland.log" 2>&1 < /dev/null 9>&- &
+  fi
+  pid=$!
+  local n=50
+  while [ ! -S "$ANLAND_SOCK" ] && [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
+  if [ ! -S "$ANLAND_SOCK" ] || ! kill -0 "$pid" 2>/dev/null; then
+    die "anland daemon did not create $ANLAND_SOCK (log: $ANLAND_DIR/anland.log)"
+  fi
+  echo "$pid" > "$ANLAND_MARK"
+  log "anland daemon started (pid $pid, socket $ANLAND_SOCK)"
+}
+
+# GPU mode: kgsl (Qualcomm Adreno, Turnip/freedreno) or software (llvmpipe). Sets GPU_MODE.
+resolve_gpu() {
+  case "$PULAND_GPU" in
+    kgsl) GPU_MODE=kgsl ;;
+    software) GPU_MODE=software ;;
+    auto | "") if [ -e /dev/kgsl-3d0 ]; then GPU_MODE=kgsl; else GPU_MODE=software; fi ;;
+    *) die "PULAND_GPU must be kgsl, software or auto (got: $PULAND_GPU)" ;;
+  esac
+  if [ "$GPU_MODE" = kgsl ] && [ ! -e /dev/kgsl-3d0 ]; then
+    die "PULAND_GPU=kgsl but /dev/kgsl-3d0 does not exist"
+  fi
+  if [ "$GPU_MODE" = software ]; then
+    if [ "$PULAND_GPU" = auto ] || [ -z "$PULAND_GPU" ]; then
+      log "untested: no Adreno GPU, using software rendering"
+    else
+      log "untested: software rendering forced by PULAND_GPU=$PULAND_GPU"
+    fi
+  fi
+}
+
+# Timezone: PULAND_TZ, then the Android setting, then the guest /etc/timezone, then UTC.
+# Sets HOST_TZ and TZ_SRC. Only names that exist in the guest zoneinfo are accepted from the Android setting or /etc/timezone.
+resolve_tz() {
+  local z="" gp=""
+  if [ -n "${PULAND_TZ:-}" ]; then HOST_TZ="$PULAND_TZ"; TZ_SRC="PULAND_TZ"; return 0; fi
+  if command -v getprop >/dev/null 2>&1; then gp=getprop
+  elif [ -x /system/bin/getprop ]; then gp=/system/bin/getprop
+  fi
+  [ -n "$gp" ] && z="$(timeout 3 "$gp" persist.sys.timezone 2>/dev/null | tr -d '\r\n')"
+  if [ -n "$z" ] && [ -f "$ROOTFS/usr/share/zoneinfo/$z" ]; then HOST_TZ="$z"; TZ_SRC="Android setting"; return 0; fi
+  z=""
+  [ -r "$ROOTFS/etc/timezone" ] && z="$(tr -d '\r\n' < "$ROOTFS/etc/timezone" 2>/dev/null)"
+  if [ -n "$z" ] && [ -f "$ROOTFS/usr/share/zoneinfo/$z" ]; then HOST_TZ="$z"; TZ_SRC="guest /etc/timezone"; return 0; fi
+  HOST_TZ=UTC; TZ_SRC="default"
+}
+
+# Locale: PULAND_LOCALE, then LANG in the guest /etc/default/locale (read as text, not sourced), then en_US.UTF-8.
+# Sets LOCALE_VAL and LOCALE_SRC.
+resolve_locale() {
+  local l=""
+  if [ -n "${PULAND_LOCALE:-}" ]; then LOCALE_VAL="$PULAND_LOCALE"; LOCALE_SRC="PULAND_LOCALE"; return 0; fi
+  [ -r "$ROOTFS/etc/default/locale" ] && l="$(sed -n 's/^[[:space:]]*LANG=//p' "$ROOTFS/etc/default/locale" 2>/dev/null | tail -n 1 | tr -d "\"'\r ")"
+  if [ -n "$l" ]; then LOCALE_VAL="$l"; LOCALE_SRC="guest /etc/default/locale"; else LOCALE_VAL=en_US.UTF-8; LOCALE_SRC="default"; fi
+}
+
+# Build the guest binds and env (dry-run, checks and launch use the same values).
+# $1 = write: also update the timezone files in the guest rootfs. Only the real launch passes it.
+build_cmd() {
+  BINDS=(-b "$ANLAND_DIR:/tmp/anland")
+  if [ "$GPU_MODE" = kgsl ]; then
+    BINDS+=(-b /dev/kgsl-3d0)
+    [ -e /dev/dma_heap ] && BINDS+=(-b /dev/dma_heap)
+    GPU_ENV=(MESA_LOADER_DRIVER_OVERRIDE=kgsl TURNIP_KMD=kgsl GALLIUM_DRIVER=freedreno
+      FD_FORCE_KGSL=1 XWAYLAND_FORCE_KGSL_SURFACELESS=1
+      PRX_VIRT_DRM=1 FD_MESA_DEBUG=noubwc,notile)
+  else
+    GPU_ENV=(LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe PRX_VIRT_DRM=1)
+  fi
+  # Korean input: bind the nimf socket dir to /tmp/nimf and /tmp/xdg/nimf (same way as prx-run)
+  NIMF_DIR=""
+  local d
+  for d in "$HOST_RUN/nimf" "$TMPDIR/nimf"; do
+    [ -S "$d/socket" ] && { NIMF_DIR="$d"; break; }
+  done
+  [ -n "$NIMF_DIR" ] && BINDS+=(-b "$NIMF_DIR:/tmp/nimf" -b "$NIMF_DIR:/tmp/xdg/nimf")
+  [ -d "$TMPDIR/prx-open" ] && BINDS+=(-b "$TMPDIR/prx-open:/tmp/prx-open")
+  [ -n "${PULAND_SDCARD:-}" ] && [ -d "$PULAND_SDCARD" ] && BINDS+=(-b "$PULAND_SDCARD:/sdcard_ext")
+
+  resolve_tz
+  resolve_locale
+  if [ "${1:-}" = write ] && [ -f "$ROOTFS/usr/share/zoneinfo/$HOST_TZ" ]; then
+    ln -sfn "/usr/share/zoneinfo/$HOST_TZ" "$ROOTFS/etc/localtime" 2>/dev/null || true
+    printf '%s\n' "$HOST_TZ" > "$ROOTFS/etc/timezone" 2>/dev/null || true
+  fi
+
+  GENV=(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    HOME=/root USER=root "LANG=$LOCALE_VAL" "LC_ALL=$LOCALE_VAL" "TZ=$HOST_TZ" TMPDIR=/tmp
+    XDG_RUNTIME_DIR="/run/user/$uid"
+    XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland
+    QT_QPA_PLATFORM=wayland ANLAND=1 ANLAND_SOCKET="$GUEST_ANLAND_SOCK"
+    ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1 ANLAND_PIPEWIRE_UNRESTRICTED=1
+    ANLAND_DRM_DEVICE=/dev/dri/renderD128 EGL_PLATFORM=surfaceless
+    "${GPU_ENV[@]}"
+    XMODIFIERS=@im=fcitx
+    # prx: /proc/PID/exe is ld-ubuntu.so, so KWin rejects special protocols used by plasmashell (window list etc.). Checks are off.
+    KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+    # Common to all AppImage/Electron apps: the prx guest has no /dev/fuse and no userns/setuid sandbox.
+    APPIMAGE_EXTRACT_AND_RUN=1 ELECTRON_DISABLE_SANDBOX=1
+    # Qt WebEngine / WebKitGTK: the guest has no user namespaces, so their sandbox is disabled (same as prx-run).
+    QTWEBENGINE_DISABLE_SANDBOX=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+    # Chromium-family Wayland flags. No GPU mode flags here.
+    PRX_CHROMIUM_FLAGS="--test-type --disable-crash-reporter --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3")
+  # Input method: under Ubuntu, KWin starts fcitx5 as the Wayland input method (kwinrc [Wayland] InputMethod),
+  # so Qt/GTK IM_MODULE is left unset (KDE recommendation). XMODIFIERS=@im=fcitx uses the GENV value above.
+
+  # Script run inside the guest: prepare /run/user/UID, audio (only if present), start Plasma in a dbus session
+  GUEST_SCRIPT='set -u
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null  # Xwayland needs the sticky bit (same as upstream container mode)
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR" || { echo "PRXPLASMA: cannot prepare $XDG_RUNTIME_DIR" >&2; exit 1; }
+rm -f "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null
+export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/anland-pulse"
+export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+mkdir -p "$PULSE_RUNTIME_PATH" /tmp/anland/guest-logs 2>/dev/null
+if command -v pipewire >/dev/null 2>&1; then
+  pipewire > /tmp/anland/guest-logs/pipewire.log 2>&1 &
+  # Wait up to 1.5 s (0.1 s steps) for the pipewire socket instead of a fixed sleep 1
+  pw_i=0
+  while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ "$pw_i" -lt 15 ]; do sleep 0.1; pw_i=$((pw_i + 1)); done
+  command -v wireplumber >/dev/null 2>&1 && wireplumber > /tmp/anland/guest-logs/wireplumber.log 2>&1 &
+  command -v pipewire-pulse >/dev/null 2>&1 && pipewire-pulse > /tmp/anland/guest-logs/pipewire-pulse.log 2>&1 &
+else
+  echo "PRXPLASMA: audio skipped (pipewire missing)" >&2
+fi
+# Common GPU rule (same as prx-run): set the Vulkan ICD only when kgsl exists, LIBGL_ALWAYS_SOFTWARE is not 1, and the freedreno ICD exists
+FREEDRENO_ICD=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+if [ -e /dev/kgsl-3d0 ] && [ "${LIBGL_ALWAYS_SOFTWARE:-}" != 1 ] && [ -e "$FREEDRENO_ICD" ]; then
+  export VK_DRIVER_FILES="$FREEDRENO_ICD" VK_ICD_FILENAMES="$FREEDRENO_ICD"
+fi
+# System D-Bus: same approach as xfce-session-start (for system services such as timedate1)
+if ! timeout 3 dbus-send --system --dest=org.freedesktop.DBus --print-reply / org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+  rm -f /run/dbus/pid /run/dbus/system_bus_socket
+  dbus-daemon --system --fork >/dev/null 2>&1 || echo "PRXPLASMA: system dbus failed" >&2
+fi
+exec dbus-run-session -- startplasma-wayland'
+
+  # prx login command line (PRX_ARGS). Dry-run prints it and the real launch runs it.
+  PRX_ARGS=(login "$DISTRO" --no-root-id -w /root -e PRXPLASMA_STACK=1 "${BINDS[@]}" -- env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u TZ "${GENV[@]}" sh -c "$GUEST_SCRIPT")
+}
+
+# Guest readiness from host files only (no prx login, which took 4-5 s). Guest binds are not checked here;
+# a failed bind shows up in the guest shell or the Plasma log.
+guest_check() {
+  local c r
+  for c in startplasma-wayland dbus-run-session kwin_wayland pipewire; do
+    r=no
+    [ -x "$ROOTFS/usr/bin/$c" ] && r=yes
+    echo "PRXPLASMA_CMD $c $r"
+  done
+  if [ -S "$ANLAND_SOCK" ]; then echo PRXPLASMA_SOCK yes; else echo PRXPLASMA_SOCK no; fi
+  if [ -e /dev/kgsl-3d0 ]; then echo PRXPLASMA_KGSL yes; else echo PRXPLASMA_KGSL no; fi
+}
+
+# Read-only report. Starts nothing, probes no socket (a probe could disturb a live daemon),
+# writes nothing to the guest. Returns 1 when a hard blocker is missing.
+dry_run_report() {
+  local s out blockers=0 rb sudo_d open_d miss="" c app
+  resolve_gpu
+  build_cmd
+  st() { if "$@"; then echo OK; else echo MISSING; fi; }
+  echo "prx             : $PRX $(st test -x "$PRX")"
+  [ -x "$PRX" ] || blockers=$((blockers + 1))
+  echo "rootfs          : $ROOTFS $(st test -d "$ROOTFS")"
+  if [ -d "$ROOTFS" ]; then
+    echo "guest /run      : $(if [ -d "$ROOTFS/run" ]; then echo exists; else echo "absent (mkdir in guest creates it)"; fi)"
+  else
+    echo "guest $DISTRO not installed (no rootfs at $ROOTFS; install it with prx first)"
+    blockers=$((blockers + 1))
+  fi
+  echo "guest runtime   : /run/user/$uid (guest uid $uid, --no-root-id)"
+  for c in flock pgrep timeout stat tr; do command -v "$c" >/dev/null 2>&1 || miss+="$c "; done
+  if [ -z "$miss" ]; then echo "host tools      : OK"; else echo "host tools      : MISSING ${miss% } (Termux: pkg install util-linux procps coreutils)"; blockers=$((blockers + 1)); fi
+  if command -v anland >/dev/null 2>&1; then
+    echo "host anland cmd : OK ($(command -v anland))"
+  else
+    echo "host anland cmd : MISSING (Anland must be installed by hand: the APK and its Termux package; puland cannot start the daemon without it)"
+    blockers=$((blockers + 1))
+  fi
+  if command -v pm >/dev/null 2>&1; then
+    if timeout 5 pm path com.anland.termux 2>/dev/null | grep -q '^package:'; then
+      app=installed
+    else
+      app="MISSING (install the Anland APK by hand: package com.anland.termux; the display will not connect without it)"
+    fi
+  else
+    app="unknown (pm not available on this device)"
+  fi
+  echo "anland app      : $app"
+  if rb=$(rish_bin); then
+    echo "rish (Shizuku)  : $rb (app switch via rish)"
+  else
+    echo "rish (Shizuku)  : not found (app switch falls back to am; if that fails, open the Anland app by hand)"
+  fi
+  if [ -S "$ANLAND_SOCK" ]; then s="socket present (liveness not probed in dry-run)"
+  elif [ -e "$ANLAND_SOCK" ]; then s="exists, not a socket"
+  else s="absent"; fi
+  echo "host anland sock: $ANLAND_SOCK ($s)"
+  echo "host anland proc: $(anland_proc_running && echo running || echo stopped)"
+  if host_kwin_running; then
+    echo "host kwin       : running -> normal run refuses; use --restart to clean up first"
+  else
+    echo "host kwin       : stopped"
+  fi
+  if active_s=$(detect_active_sessions); then
+    echo "active sessions : $active_s -> normal run refuses; --restart cleans all and restarts"
+  else
+    echo "active sessions : none"
+  fi
+  echo "gpu mode        : $GPU_MODE (PULAND_GPU=$PULAND_GPU)"
+  echo "guest timezone  : $HOST_TZ ($TZ_SRC)"
+  echo "guest locale    : $LOCALE_VAL ($LOCALE_SRC)"
+  echo "kgsl            : $([ -e /dev/kgsl-3d0 ] && echo present || echo absent)"
+  echo "dma_heap        : $([ -e /dev/dma_heap ] && echo present || echo absent)"
+  echo "nimf dir        : ${NIMF_DIR:-none (no socket at $HOST_RUN/nimf/socket or $TMPDIR/nimf/socket)}"
+  if [ -n "${PULAND_SDCARD:-}" ]; then
+    echo "sdcard          : $PULAND_SDCARD ($([ -d "$PULAND_SDCARD" ] && echo bound || echo missing))"
+  else
+    echo "sdcard          : none (set PULAND_SDCARD to bind one)"
+  fi
+  if sudo_d=$(find_tool prx-sudo-daemon); then echo "prx-sudo-daemon : $sudo_d (optional, ensure at launch)"; else echo "prx-sudo-daemon : not found (optional)"; fi
+  if open_d=$(find_tool prx-open-daemon); then echo "prx-open-daemon : $open_d (optional, ensure at launch)"; else echo "prx-open-daemon : not found (optional)"; fi
+  out=$(guest_check 2>&1 | tail -n 10)
+  echo "guest check     : (host files, no prx login)"
+  printf '%s\n' "$out" | sed 's/^/                  /'
+  printf 'prx command    : '; printf '%q ' "$PRX" "${PRX_ARGS[@]}"; echo
+  echo "guest script    :"
+  printf '%s\n' "$GUEST_SCRIPT" | sed 's/^/                  /'
+  echo "log / pid / lock: $LOG / $PIDFILE / $LOCK_FILE"
+  bash -n "$SELF" && echo "syntax OK"
+  if [ "$blockers" -gt 0 ]; then
+    echo "dry-run: $blockers blocker(s) found; a real start would fail"
+    return 1
+  fi
+  echo "dry-run: no blockers"
+  return 0
+}
+
+# Preconditions for a real start (checked in the parent too, so a background start fails fast).
+require_prereqs() {
+  [ -x "$PRX" ] || die "prx not found: $PRX (set PULAND_PRX or put prx in PATH)"
+  [ -d "$ROOTFS" ] || die "guest $DISTRO not installed (no rootfs at $ROOTFS); install it with prx first"
+}
+
+stop_all() {
+  local -a targets=() alive=()
+  local pid pgid grp=0 ancestors=" " _p=$$
+  while [ "${_p:-0}" -gt 1 ]; do
+    ancestors+="$_p "
+    _p=$(awk '/^PPid:/{print $2}' "/proc/$_p/status" 2>/dev/null)
+  done
+  if [ -r "$PIDFILE" ]; then
+    read -r pid pgid < "$PIDFILE"
+    if [ -n "${pid:-}" ] && [[ "$ancestors" != *" $pid "* ]] && [ -d "/proc/$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q puland; then
+      targets+=("$pid")
+      if [ "${pgid:-}" = "$pid" ] && [ "$pgid" != "$(pgid_of $$)" ]; then grp="$pgid"; kill -TERM -- "-$pgid" 2>/dev/null; fi
+    fi
+  fi
+  while IFS= read -r pid; do
+    [ -n "$pid" ] && [[ "$ancestors" != *" $pid "* ]] && targets+=("$pid")
+  done < <(guest_pids)
+
+  if [ ${#targets[@]} -eq 0 ]; then
+    log "no puland guest processes"
+  else
+    kill -TERM "${targets[@]}" 2>/dev/null
+    for _ in {1..15}; do
+      alive=()
+      for pid in "${targets[@]}"; do [ -d "/proc/$pid" ] && alive+=("$pid"); done
+      [ ${#alive[@]} -eq 0 ] && break
+      sleep 0.2
+    done
+    if [ ${#alive[@]} -gt 0 ]; then
+      kill -KILL "${alive[@]}" 2>/dev/null
+      [ "$grp" != 0 ] && kill -KILL -- "-$grp" 2>/dev/null
+    fi
+    log "guest processes stopped (targets: ${#targets[@]})"
+  fi
+  if [ -r "$TMPDIR/puland-upowerd.pid" ]; then
+    pid=$(cat "$TMPDIR/puland-upowerd.pid" 2>/dev/null)
+    if [ -n "$pid" ] && [ -d "/proc/$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q upowerd; then
+      kill "$pid" 2>/dev/null
+      log "stopped host upowerd bridge (pid $pid)"
+    fi
+    rm -f "$TMPDIR/puland-upowerd.pid"
+  fi
+  rm -f "$PIDFILE"
+
+  if [ -r "$ANLAND_MARK" ]; then
+    pid=$(cat "$ANLAND_MARK" 2>/dev/null)
+    if [ -n "$pid" ] && [ -d "/proc/$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q anland; then
+      kill "$pid" 2>/dev/null
+      log "stopped anland daemon that puland started (pid $pid)"
+    fi
+    rm -f "$ANLAND_MARK"
+  else
+    log "anland daemon was not started by puland; left running"
+  fi
+}
+
+# Android BAL (background activity launch) workaround: when rish (Shizuku shell, uid 2000) is alive,
+# run am start through rish; fall back to the Termux am start only when rish fails or is missing.
+anland_top() {
+  local rb
+  rb=$(rish_bin) || return 1
+  timeout 5 "$rb" -c 'dumpsys activity activities | grep -m1 topResumedActivity' 2>/dev/null | grep -q com.anland.termux
+}
+
+am_start_cmd() {
+  local rb qcmd="" a
+  if rb=$(rish_bin); then
+    for a in "$@"; do
+      qcmd+=" $(printf '%q' "$a")"
+    done
+    if timeout 8 "$rb" -c "am start$qcmd" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  am start "$@" >/dev/null 2>&1
+}
+
+cleanup_all_sessions() {
+  local l
+  log "cleaning up existing Anland/KWin sessions"
+  stop_all
+  # Optional native (Termux) stack: only when its tool is installed
+  if [ -x "$PFX/bin/tnland" ]; then
+    timeout 60 "$PFX/bin/tnland" --stop 2>&1 | while IFS= read -r l; do log "tnland --stop: $l"; done
+    timeout 60 "$PFX/bin/tnland" --weston --stop 2>&1 | while IFS= read -r l; do log "tnland --weston --stop: $l"; done
+  fi
+  sleep 0.5
+}
+
+launch() {
+  if $force_restart; then
+    cleanup_all_sessions
+  fi
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    log "another puland session is running (lock held); skipping"
+    exit 1
+  fi
+  printf '%s %s\n' "$$" "$(pgid_of $$)" > "$PIDFILE"
+  trap 'read -r p _ < "$PIDFILE" 2>/dev/null; [ "$p" = "$$" ] && rm -f "$PIDFILE"' EXIT
+
+  log "starting KDE Plasma (Wayland) in prx $DISTRO; anland socket: $ANLAND_SOCK"
+  if host_kwin_running; then
+    die "host kwin_wayland is running and may hold the same anland daemon. Stop it first or use --restart"
+  fi
+  resolve_gpu
+  # App switch order: if the Anland app is in front, send it to the background (HOME) to avoid a black screen.
+  # If Termux or another app is in front, skip the HOME switch to keep the loading screen and the BAL allowance.
+  if [ "${PRXPLASMA_NO_APP_SWITCH:-0}" != 1 ] && command -v am >/dev/null 2>&1; then
+    if anland_top; then
+      log "app switch: Anland is foreground; sending to background (HOME)"
+      am_start_cmd --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME
+      sleep 1
+    else
+      log "app switch: Anland not foreground; skipping HOME switch"
+    fi
+  fi
+  start_anland
+  local sudo_d open_d
+  if sudo_d=$(find_tool prx-sudo-daemon); then
+    "$sudo_d" ensure >/dev/null 2>&1 || log "warn: prx-sudo-daemon ensure failed"
+  fi
+  if open_d=$(find_tool prx-open-daemon); then
+    "$open_d" ensure >/dev/null 2>&1 || log "warn: prx-open-daemon ensure failed"
+  fi
+  anlog_off=$(stat -c %s "$ANLAND_DIR/anland.log" 2>/dev/null || echo 0)
+  build_cmd write
+
+  [ -x "$PRX" ] || die "prx not found: $PRX"
+  out=$(guest_check 2>&1)
+  if ! printf '%s\n' "$out" | grep -q '^PRXPLASMA_CMD startplasma-wayland yes'; then
+    printf '%s\n' "$out" | tail -n 8
+    die "startplasma-wayland is not installed in the guest. Install the KDE Plasma packages in the guest first (see setup-desktop.sh)"
+  fi
+  if ! printf '%s\n' "$out" | grep -q '^PRXPLASMA_SOCK yes'; then
+    die "guest cannot see $GUEST_ANLAND_SOCK (bind of $ANLAND_DIR failed or daemon missing)"
+  fi
+  log "guest check OK (startplasma-wayland present, anland socket visible in guest)"
+
+  rm -f "$ROOTFS/run/user/$uid"/wayland-* 2>/dev/null
+  "$PRX" "${PRX_ARGS[@]}" 9>&- &
+  prx_pid=$!
+  # Connect the host Termux upowerd to the guest system D-Bus (Termux upowerd uses DBUS_SESSION_BUS_ADDRESS)
+  if [ -x "$PREFIX/libexec/upowerd" ]; then
+    (
+      ssock="$ROOTFS/run/dbus/system_bus_socket"
+      for ((j = 0; j < 150; j++)); do
+        [ -S "$ssock" ] && break
+        kill -0 "$prx_pid" 2>/dev/null || exit 0
+        sleep 0.2
+      done
+      if [ -S "$ssock" ]; then
+        if [ -r "$TMPDIR/puland-upowerd.pid" ]; then
+          oldp=$(cat "$TMPDIR/puland-upowerd.pid" 2>/dev/null)
+          [ -n "$oldp" ] && kill "$oldp" 2>/dev/null || true
+        fi
+        setsid env DBUS_SESSION_BUS_ADDRESS="unix:path=$ssock" "$PREFIX/libexec/upowerd" > "$TMPDIR/puland-upowerd.log" 2>&1 < /dev/null 9>&- &
+        echo "$!" > "$TMPDIR/puland-upowerd.pid"
+      fi
+    ) 9>&- &
+  fi
+  if [ "${PRXPLASMA_NO_APP_SWITCH:-0}" != 1 ] && command -v am >/dev/null 2>&1; then
+    # Wait up to 90 s for the guest KWin Wayland socket (guest /run/user/UID = host $ROOTFS/run/user/UID)
+    gsock=""
+    for ((i = 0; i < 450; i++)); do
+      for f in "$ROOTFS/run/user/$uid"/wayland-[0-9]*; do
+        [ -S "$f" ] && { gsock="$f"; break; }
+      done
+      [ -n "$gsock" ] && break
+      kill -0 "$prx_pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if [ -z "$gsock" ]; then
+      log "guest KWin socket did not appear (prx alive: $(kill -0 "$prx_pid" 2>/dev/null && echo yes || echo no)); not switching to the app. see $LOG"
+    else
+      log "guest KWin socket is up: ${gsock##*/}; bringing the Anland app to front"
+      sleep 1
+      if ! am_start_cmd --user 0 -n com.anland.termux/com.anland.termux.MainActivity; then
+        log "could not bring the Anland app to front automatically (rish/Shizuku and am failed); open the Anland app by hand"
+      fi
+      conn=false
+      for ((i = 0; i < 75; i++)); do
+        if tail -c +"$((anlog_off + 1))" "$ANLAND_DIR/anland.log" 2>/dev/null | grep -q 'consumer connected'; then conn=true; break; fi
+        sleep 0.2
+      done
+      if $conn; then
+        log "Plasma(Anland) is up (consumer connected)"
+      else
+        log "Plasma is up, but the Anland app has not connected within 15s. Open the Anland Termux app by hand."
+      fi
+    fi
+  fi
+  wait "$prx_pid"
+  rc=$?
+  log "prx login exited (rc=$rc); guest session ended"
+  exit "$rc"
+}
+
+if $stop_only; then
+  stop_all
+  exit 0
+fi
+
+if $dry_run; then
+  dry_run_report
+  exit $?
+fi
+
+require_prereqs
+
+# Background start shows progress from the log written by the child process
+wait_boot_progress() {
+  local off=$1 cpid=$2 s0=0 s1=0 s2=0 s3=0 i chunk
+  echo "[puland] starting... (log: $LOG)"
+  for ((i = 0; i < 360; i++)); do
+    chunk=$(tail -c +"$((off + 1))" "$LOG" 2>/dev/null || true)
+    if [ "$s0" = 0 ] && printf '%s\n' "$chunk" | grep -q 'cleaning up existing Anland/KWin sessions'; then
+      echo "[puland] cleaning up existing sessions/processes..."
+      s0=1
+    fi
+    if [ "$s1" = 0 ] && printf '%s\n' "$chunk" | grep -qE 'anland daemon (started|already live)'; then
+      echo "[puland] 1/4 anland daemon ready"
+      s1=1
+    fi
+    if [ "$s2" = 0 ] && printf '%s\n' "$chunk" | grep -q 'guest check OK'; then
+      echo "[puland] 2/4 starting Ubuntu Plasma (KWin Wayland)..."
+      s2=1
+    fi
+    if [ "$s3" = 0 ] && printf '%s\n' "$chunk" | grep -q 'guest KWin socket is up'; then
+      echo "[puland] 3/4 Wayland socket ready, switching to Anland..."
+      s3=1
+    fi
+    if printf '%s\n' "$chunk" | grep -q 'Plasma(Anland) is up'; then
+      echo "[puland] 4/4 Plasma (Anland) connected!"
+      return 0
+    fi
+    if printf '%s\n' "$chunk" | grep -q 'has not connected within 15s'; then
+      echo "[puland] Plasma is ready (Anland did not auto-connect in time; open the Anland app by hand)"
+      return 0
+    fi
+    if printf '%s\n' "$chunk" | grep -q 'another puland session is running'; then
+      echo "[puland] another session is already running (use puland --restart)"
+      return 1
+    fi
+    if printf '%s\n' "$chunk" | grep -qE 'FAILED:|guest session ended'; then
+      printf '%s\n' "$chunk" | tail -n 8
+      return 1
+    fi
+    if ! kill -0 "$cpid" 2>/dev/null; then
+      chunk=$(tail -c +"$((off + 1))" "$LOG" 2>/dev/null || true)
+      if printf '%s\n' "$chunk" | grep -q 'another puland session is running'; then
+        echo "[puland] another session is already running (use puland --restart)"
+        return 1
+      fi
+      printf '%s\n' "$chunk" | grep -q 'Plasma(Anland) is up' && { echo "[puland] 4/4 Plasma (Anland) connected!"; return 0; }
+      echo "[puland] the launch process exited (log: $LOG)"
+      return 1
+    fi
+    sleep 0.25
+  done
+  echo "[puland] timed out (log: $LOG)"
+  return 1
+}
+
+if ! $force_restart; then
+  if active_s=$(detect_active_sessions); then
+    echo "[puland] not starting: a previous Anland session is still active: $active_s"
+    echo "[puland] clean up and restart: puland --restart  (stop only: puland --stop)"
+    exit 1
+  fi
+fi
+
+if ! $run_fg; then
+  log_off=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+  # Default: re-run this script with --fg in its own session. The child writes $LOG itself (tee),
+  # so the output here is discarded to avoid duplicate lines.
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$SELF" --fg "${orig_args[@]}" > /dev/null 2>&1 < /dev/null &
+  else
+    nohup "$SELF" --fg "${orig_args[@]}" > /dev/null 2>&1 < /dev/null &
+  fi
+  cpid=$!
+  if $wait_ready; then
+    wait_boot_progress "$log_off" "$cpid"
+    exit $?
+  fi
+  log "started in background (pid $cpid, log $LOG). Stop with: $SELF --stop"
+  exit 0
+fi
+
+# Foreground: also keep the output in the log
+exec > >(tee -a "$LOG") 2>&1
+launch
