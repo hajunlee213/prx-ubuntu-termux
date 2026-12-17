@@ -15,7 +15,7 @@ REPO_DIR=$(cd "$(dirname "$0")" && pwd)
 
 DISTRO=ubuntu
 PREFIX_DIR=$HOME/.local
-PRX_REPO=https://github.com/hajunlee213/prx-hybrid.git
+PRX_REPO=https://github.com/hjlee213/prx-hybrid.git
 PRX_REF=v1.1.0
 PRX_SRC=""
 ROOTFS_URL=""
@@ -61,7 +61,7 @@ Installs prx, an Ubuntu 26.04 guest and the KDE Plasma desktop started by `pulan
 Options:
   --distro NAME          guest container name (default: ubuntu); the guest is always Ubuntu
   --prefix DIR           host install prefix for prx and puland (default: $HOME/.local)
-  --prx-repo URL         prx-hybrid repository (default: https://github.com/hajunlee213/prx-hybrid.git)
+  --prx-repo URL         prx-hybrid repository (default: https://github.com/hjlee213/prx-hybrid.git)
   --prx-ref REF          branch, tag or commit to check out (default: v1.1.0, the tested release)
   --prx-src DIR          use a local prx-hybrid checkout instead of cloning
   --rootfs-url URL       rootfs archive to use instead of Ubuntu Base (needs --rootfs-sha256)

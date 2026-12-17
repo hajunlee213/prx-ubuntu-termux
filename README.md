@@ -12,7 +12,7 @@ This repository sets up a full Ubuntu 26.04 desktop (KDE Plasma 6, KWin on Wayla
 Termux, without root, and shows it on screen through the [Anland](https://github.com/lfdevs/anland-termux)
 display app.
 
-- **Runtime:** [prx-hybrid](https://github.com/hajunlee213/prx-hybrid) runs the Ubuntu guest
+- **Runtime:** [prx-hybrid](https://github.com/hjlee213/prx-hybrid) runs the Ubuntu guest
   (an `LD_PRELOAD` container, no root, no ptrace for ordinary programs).
 - **Display:** the guest's own `kwin_wayland` draws to the Anland daemon on the Android side.
 - **Launcher:** `puland` starts and stops the Plasma session.
@@ -41,7 +41,7 @@ to the front by itself. Without it, open the Anland app by hand.
 
 ## Install
 
-    git clone https://github.com/hajunlee213/prx-ubuntu-termux
+    git clone https://github.com/hjlee213/prx-ubuntu-termux
     cd prx-ubuntu-termux
     bash setup-desktop.sh --dry-run     # see what it will do
     bash setup-desktop.sh               # do it
